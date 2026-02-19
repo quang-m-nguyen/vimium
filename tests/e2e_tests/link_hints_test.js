@@ -14,6 +14,15 @@ context("link hints", () => {
     await tab.waitFor(() => tab.path() == "/fixtures/link_destination.html");
   });
 
+  should("show link hints on page load when automatic hints are enabled", async ({ tab }) => {
+    await tab.harness.setSettings({ autoActivateLinkHints: true });
+    await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
+    assert.equal(1, (await tab.hintMarkers()).length);
+
+    await tab.keys("<esc>");
+    await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length == 0);
+  });
+
   should("open a link in a new tab", async ({ tab }) => {
     await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
     await tab.keys("F");
