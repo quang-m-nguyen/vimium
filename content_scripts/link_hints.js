@@ -442,6 +442,7 @@ class LinkHintsMode {
     this.linkActivator = undefined;
     // The link-hints "mode" (in the key-handler, indicator sense).
     this.hintMode = null;
+    this.pendingOptionTap = false;
     // A count of the number of Tab presses since the last non-Tab keyboard event.
     this.tabCount = 0;
     // Whether we're waiting for the user to confirm a single match before activating it. One of:
@@ -473,6 +474,13 @@ class LinkHintsMode {
       exitOnClick: true,
       keydown: this.onKeyDownInMode.bind(this),
       keypress: this.onKeyPressInMode.bind(this),
+      keyup: this.onKeyUpInMode.bind(this),
+    });
+    this.hintMode.push({
+      blur: () => {
+        this.pendingOptionTap = false;
+        return this.hintMode.continueBubbling;
+      },
     });
 
     this.hintMode.onExit((event) => {
@@ -481,6 +489,7 @@ class LinkHintsMode {
       this.confirming = null;
 
       const hintsWereCancelled = (event?.type === "click") ||
+        ((event?.type === "keyup") && (event.key === "Alt")) ||
         ((event?.type === "keydown") &&
           (KeyboardUtils.isEscape(event) || KeyboardUtils.isBackspace(event)));
       if (hintsWereCancelled) {
@@ -587,6 +596,11 @@ class LinkHintsMode {
 
   // Handles all keyboard events.
   onKeyDownInMode(event) {
+    if (!event.repeat) {
+      this.pendingOptionTap = event.key === "Alt" && !event.ctrlKey && !event.metaKey &&
+        !event.shiftKey;
+    }
+
     if (this.confirming) {
       if ((this.confirming === "enter") && (event.key === "Enter")) {
         this.finishConfirmation(true);
@@ -685,6 +699,14 @@ class LinkHintsMode {
     if (this.confirming === "timeout") {
       this.resetConfirmTimer();
     }
+  }
+
+  onKeyUpInMode(event) {
+    if (event.key === "Alt" && this.pendingOptionTap) {
+      this.hintMode.exit(event);
+      return handlerStack.suppressEvent;
+    }
+    return handlerStack.continueBubbling;
   }
 
   updateVisibleMarkers() {
