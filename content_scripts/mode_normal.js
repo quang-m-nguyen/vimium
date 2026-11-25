@@ -12,6 +12,15 @@ class NormalMode extends KeyHandlerMode {
 
     super.init(Object.assign(defaults, options));
 
+    this.push(optionTapHandlers(() => {
+      if (this.passKeys?.includes("f") || HelpDialog.isShowing()) {
+        return this.continueBubbling;
+      }
+      this.reset();
+      LinkHints.activateMode(1, {});
+      return this.suppressEvent;
+    }));
+
     chrome.storage.session.get(
       "normalModeKeyStateMapping",
       (items) => this.setKeyMapping(items.normalModeKeyStateMapping),

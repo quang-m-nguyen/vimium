@@ -425,6 +425,31 @@ const LinkHints = {
   },
 };
 
+// An Option tap ends on keyup so pressing another key while holding Option cancels the tap.
+function optionTapHandlers(onTap) {
+  let pendingTap = false;
+  return {
+    keydown(event) {
+      if (!event.repeat) {
+        pendingTap = event.key === "Alt" && !pendingTap && !event.ctrlKey && !event.metaKey &&
+          !event.shiftKey;
+      }
+      return handlerStack.continueBubbling;
+    },
+    keyup(event) {
+      if (event.key === "Alt" && pendingTap) {
+        pendingTap = false;
+        return onTap(event);
+      }
+      return handlerStack.continueBubbling;
+    },
+    blur() {
+      pendingTap = false;
+      return handlerStack.continueBubbling;
+    },
+  };
+}
+
 class LinkHintsMode {
   // @mode: One of the enums listed at the top of this file.
   constructor(hintDescriptors, mode) {
@@ -442,7 +467,6 @@ class LinkHintsMode {
     this.linkActivator = undefined;
     // The link-hints "mode" (in the key-handler, indicator sense).
     this.hintMode = null;
-    this.pendingOptionTap = false;
     // A count of the number of Tab presses since the last non-Tab keyboard event.
     this.tabCount = 0;
     // Whether we're waiting for the user to confirm a single match before activating it. One of:
@@ -474,14 +498,11 @@ class LinkHintsMode {
       exitOnClick: true,
       keydown: this.onKeyDownInMode.bind(this),
       keypress: this.onKeyPressInMode.bind(this),
-      keyup: this.onKeyUpInMode.bind(this),
     });
-    this.hintMode.push({
-      blur: () => {
-        this.pendingOptionTap = false;
-        return this.hintMode.continueBubbling;
-      },
-    });
+    this.hintMode.push(optionTapHandlers((event) => {
+      this.hintMode.exit(event);
+      return handlerStack.suppressEvent;
+    }));
 
     this.hintMode.onExit((event) => {
       // If we were mid-confirmation (see beginConfirmation()), clear its pending timer.
@@ -596,11 +617,6 @@ class LinkHintsMode {
 
   // Handles all keyboard events.
   onKeyDownInMode(event) {
-    if (!event.repeat) {
-      this.pendingOptionTap = event.key === "Alt" && !event.ctrlKey && !event.metaKey &&
-        !event.shiftKey;
-    }
-
     if (this.confirming) {
       if ((this.confirming === "enter") && (event.key === "Enter")) {
         this.finishConfirmation(true);
@@ -699,14 +715,6 @@ class LinkHintsMode {
     if (this.confirming === "timeout") {
       this.resetConfirmTimer();
     }
-  }
-
-  onKeyUpInMode(event) {
-    if (event.key === "Alt" && this.pendingOptionTap) {
-      this.hintMode.exit(event);
-      return handlerStack.suppressEvent;
-    }
-    return handlerStack.continueBubbling;
   }
 
   updateVisibleMarkers() {

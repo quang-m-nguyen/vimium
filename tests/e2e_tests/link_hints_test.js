@@ -23,7 +23,7 @@ context("link hints", () => {
     await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length == 0);
   });
 
-  should("dismiss automatic hints with an unmodified Alt tap", async ({ tab }) => {
+  should("toggle automatic hints with an unmodified Alt tap", async ({ tab }) => {
     await tab.harness.setSettings({ autoActivateLinkHints: true });
     await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
     assert.equal(1, (await tab.hintMarkers()).length);
@@ -36,6 +36,16 @@ context("link hints", () => {
     await tab.page.keyboard.down("Alt");
     assert.equal(1, (await tab.hintMarkers()).length);
     await tab.page.keyboard.up("Alt");
+    await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length == 0);
+
+    await tab.page.keyboard.down("Alt");
+    await tab.page.keyboard.press("Shift");
+    await tab.page.keyboard.up("Alt");
+    assert.equal([], await tab.hintMarkers());
+
+    await tab.page.keyboard.press("Alt");
+    assert.equal(1, (await tab.hintMarkers()).length);
+    await tab.page.keyboard.press("Alt");
     await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length == 0);
   });
 
