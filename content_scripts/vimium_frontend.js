@@ -200,14 +200,27 @@ const checkEnabledAfterURLChange = forTrusted(function (_request) {
 // time a keystroke is pressed before we act on that keystroke. https://stackoverflow.com/a/64407849
 const extensionHasBeenUnloaded = () => chrome.runtime?.id == null;
 
+function stopIfExtensionUnloaded(error) {
+  if (extensionHasBeenUnloaded() || error?.message === "Extension context invalidated.") {
+    onUnload();
+    return true;
+  }
+  return false;
+}
+
+function handleInitializationError(error) {
+  if (!stopIfExtensionUnloaded(error)) {
+    throw error;
+  }
+  return false;
+}
+
 // Wrapper to install event listeners.  Syntactic sugar.
 function installListener(element, event, callback) {
   element.addEventListener(
     event,
     forTrusted(function () {
-      if (extensionHasBeenUnloaded()) {
-        console.log("Vimium extension has been unloaded. Unloading content script.");
-        onUnload();
+      if (stopIfExtensionUnloaded()) {
         return;
       }
       if (isEnabledForUrl) {
@@ -256,6 +269,9 @@ globalThis.addEventListener("focus", onFocus, true);
 globalThis.addEventListener("hashchange", checkEnabledAfterURLChange, true);
 
 async function initializeOnDomReady(frameInitialization) {
+  if (stopIfExtensionUnloaded()) {
+    return;
+  }
   // Tell the background page we're in the domReady state.
   await chrome.runtime.sendMessage({ handler: "domReady" });
 
@@ -274,7 +290,7 @@ async function initializeOnDomReady(frameInitialization) {
   if (DomUtils.isTopFrame()) {
     await frameInitialization;
     if (
-      isEnabledForUrl && Settings.get("autoActivateLinkHints") &&
+      isEnabledForUrl && !stopIfExtensionUnloaded() && Settings.get("autoActivateLinkHints") &&
       !normalMode.passKeys?.includes("f")
     ) {
       LinkHints.activateMode(1, {});
@@ -436,7 +452,9 @@ async function initializePreDomReady() {
   installListeners();
   // NOTE(philc): I'm blocking further Vimium initialization on this, for simplicity. If necessary
   // we could allow other tasks to run concurrently.
-  await checkIfEnabledForUrl();
+  if (!await checkIfEnabledForUrl() || stopIfExtensionUnloaded()) {
+    return;
+  }
 
   Utils.addChromeRuntimeOnMessageListener(
     Object.keys(messageHandlers),
@@ -446,12 +464,22 @@ async function initializePreDomReady() {
 
 // Check if Vimium should be enabled or not based on the top frame's URL.
 async function checkIfEnabledForUrl() {
-  const promises = [];
-  promises.push(chrome.runtime.sendMessage({ handler: "initializeFrame" }));
-  if (!Settings.isLoaded()) {
-    promises.push(Settings.onLoaded());
+  if (stopIfExtensionUnloaded()) {
+    return false;
   }
-  const [response] = await Promise.all(promises);
+  let response;
+  try {
+    const requests = [chrome.runtime.sendMessage({ handler: "initializeFrame" })];
+    if (!Settings.isLoaded()) {
+      requests.push(Settings.onLoaded());
+    }
+    [response] = await Promise.all(requests);
+  } catch (error) {
+    return handleInitializationError(error);
+  }
+  if (stopIfExtensionUnloaded()) {
+    return false;
+  }
 
   isEnabledForUrl = response.isEnabledForUrl;
 
@@ -471,6 +499,7 @@ async function checkIfEnabledForUrl() {
   if (!isEnabledForUrl) {
     HUD.hide(true, false);
   }
+  return true;
 }
 
 // If this content script is running in the help dialog's iframe, then use the HelpDialogPage's
@@ -520,8 +549,9 @@ const HelpDialog = {
 const testEnv = globalThis.window == null;
 if (!testEnv) {
   initWindowIsFocused();
-  const frameInitialization = initializePreDomReady();
-  DomUtils.documentReady().then(() => initializeOnDomReady(frameInitialization));
+  const frameInitialization = initializePreDomReady().catch(handleInitializationError);
+  DomUtils.documentReady().then(() => initializeOnDomReady(frameInitialization))
+    .catch(handleInitializationError);
 }
 
 Object.assign(globalThis, {

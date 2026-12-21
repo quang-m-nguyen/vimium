@@ -24,4 +24,25 @@ context("normal mode", () => {
     await tab.keys("f");
     assert.equal([], await tab.hintMarkers());
   });
+
+  should(
+    "unload active hints when Chrome invalidates the extension during a frame check",
+    async ({ tab }) => {
+      await tab.harness.setSettings({ autoActivateLinkHints: true });
+      await tab.load('<a href="/fixtures/link_destination.html">target</a>');
+      assert.equal(1, (await tab.hintMarkers()).length);
+
+      const enabled = await tab.evalInContentScript(`(async () => {
+      const sendMessage = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = () => Promise.reject(new Error("Extension context invalidated."));
+      try {
+        return await checkIfEnabledForUrl();
+      } finally {
+        chrome.runtime.sendMessage = sendMessage;
+      }
+    })()`);
+      assert.equal(false, enabled);
+      assert.equal([], await tab.hintMarkers({ timeoutMs: 0 }));
+    },
+  );
 });
