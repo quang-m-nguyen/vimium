@@ -153,6 +153,45 @@ context("link hints", () => {
     },
   );
 
+  should("learn a Tab suggestion from primary mouse clicks alone", async ({ tab }) => {
+    await tab.harness.setSettings({ autoActivateLinkHints: true });
+    const server = tab.harness.server;
+    const destination = server.addInlinePage(
+      '<button id="frequent" onclick="this.dataset.used = 1"><span>Frequent</span></button> ' +
+        '<button id="other" onclick="this.dataset.used = 1">Other</button>',
+    );
+    const entry = server.addInlinePage(`<a href="${destination}"><span>Entry</span></a>`);
+    const visit = async () => {
+      await tab.page.goto(server.url(entry));
+      await tab.waitForVimium();
+      await tab.hintMarkers();
+      await tab.page.click("a span");
+      await tab.waitFor(() => tab.path() === destination);
+      await tab.waitForVimium();
+      await tab.hintMarkers();
+    };
+    const badge = () =>
+      tab.evaluate(() => Boolean(document.querySelector(".vimiumHintPrediction")));
+
+    for (let count = 0; count < 4; count++) {
+      await visit();
+      assert.equal(false, await badge());
+      // These page-generated clicks must not train a competing suggestion.
+      await tab.evaluate(() => document.querySelector("#other").click());
+      await tab.page.click("#frequent span");
+      await tab.waitFor(() => tab.evaluate(() => document.querySelector("#frequent").dataset.used));
+    }
+
+    await visit();
+    await tab.waitFor(badge);
+    await tab.keys("<tab>");
+    await tab.waitFor(() => tab.evaluate(() => document.querySelector("#frequent").dataset.used));
+    assert.equal(
+      undefined,
+      await tab.evaluate(() => document.querySelector("#other").dataset.used),
+    );
+  });
+
   should("open a link in a new tab", async ({ tab }) => {
     await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
     await tab.keys("F");

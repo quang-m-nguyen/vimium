@@ -8,6 +8,13 @@ const minimumObservations = 4;
 const minimumShare = 0.8;
 let pendingWrite = Promise.resolve();
 
+function contextFor(page, previous, now) {
+  return JSON.stringify([
+    page,
+    previous && now - previous.at <= recentContextMs ? [previous.page, previous.target] : null,
+  ]);
+}
+
 export async function suggestion(tabId, page) {
   await pendingWrite;
   const [session, history] = await Promise.all([
@@ -15,11 +22,7 @@ export async function suggestion(tabId, page) {
     chrome.storage.local.get(historyKey),
   ]);
   const now = Date.now();
-  const previous = session[sessionKey]?.[tabId];
-  const context = JSON.stringify([
-    page,
-    previous && now - previous.at <= recentContextMs ? [previous.page, previous.target] : null,
-  ]);
+  const context = contextFor(page, session[sessionKey]?.[tabId], now);
   const observations = (history[historyKey]?.[context]?.observations || [])
     .filter(({ at }) => now - at <= recentObservationMs);
   const counts = new Map();
@@ -32,10 +35,12 @@ export async function suggestion(tabId, page) {
   return { context, target: confident?.[0] };
 }
 
-export function record(tabId, page, target, context, acceptedSuggestion) {
+export function record(tabId, page, target, context, acceptedSuggestion = false) {
   pendingWrite = pendingWrite.then(async () => {
     const now = Date.now();
     const contexts = (await chrome.storage.session.get(sessionKey))[sessionKey] || {};
+    // Mouse clicks may happen before hint mode opens. Resolve their context in click order.
+    const observationContext = context ?? contextFor(page, contexts[tabId], now);
     if (target) {
       contexts[tabId] = { page, target, at: now };
     } else {
@@ -49,15 +54,18 @@ export function record(tabId, page, target, context, acceptedSuggestion) {
     });
 
     // Acceptance updates the previous action, but only explicit selections train the predictor.
-    if (acceptedSuggestion || !context) {
+    if (acceptedSuggestion) {
       return;
     }
     const history = (await chrome.storage.local.get(historyKey))[historyKey] || {};
-    const observations = (history[context]?.observations || [])
+    const observations = (history[observationContext]?.observations || [])
       .filter(({ at }) => now - at <= recentObservationMs);
     // An unidentifiable selection still counts against the predicted target's share.
     observations.push({ target: target || null, at: now });
-    history[context] = { observations: observations.slice(-maxObservations), lastUsed: now };
+    history[observationContext] = {
+      observations: observations.slice(-maxObservations),
+      lastUsed: now,
+    };
     await chrome.storage.local.set({
       [historyKey]: Object.fromEntries(
         Object.entries(history).filter(([, entry]) => now - entry.lastUsed <= recentObservationMs)

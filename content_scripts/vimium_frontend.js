@@ -229,7 +229,12 @@ const installListeners = Utils.makeIdempotent(function () {
   // the page can't set handlers to grab the keys before us.
   const events = ["keydown", "keypress", "keyup", "click", "focus", "blur", "mousedown", "scroll"];
   for (const type of events) {
-    installListener(globalThis, type, (event) => handlerStack.bubbleEvent(type, event));
+    installListener(globalThis, type, (event) => {
+      if (type === "click") {
+        learnLinkHintMouseClick(event);
+      }
+      return handlerStack.bubbleEvent(type, event);
+    });
   }
   installListener(
     document,

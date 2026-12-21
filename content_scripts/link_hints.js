@@ -473,8 +473,11 @@ function optionTapHandlers(onTap) {
   };
 }
 
+const usageLinkSelector = "a[href], area[href]";
+const usageButtonSelector = 'button, [role="button"], input[type="button"], input[type="submit"]';
+
 function hintUsageKey(element) {
-  if (element.matches("a[href], area[href]") && /^https?:\/\//i.test(element.href)) {
+  if (element.matches(usageLinkSelector) && /^https?:\/\//i.test(element.href)) {
     try {
       const url = new URL(element.href);
       const key = "link:" + url.origin + url.pathname + url.hash;
@@ -483,7 +486,7 @@ function hintUsageKey(element) {
       return;
     }
   }
-  if (element.matches('button, [role="button"], input[type="button"], input[type="submit"]')) {
+  if (element.matches(usageButtonSelector)) {
     const name = (element.id || element.getAttribute("aria-label") ||
       element.textContent.trim() || element.getAttribute("value"))?.trim();
     if (name) {
@@ -509,6 +512,27 @@ function hintPredictionKey(element, key) {
         element.getAttribute("aria-expanded"),
       ]);
   return sameAction && sameAction.length <= 512 ? sameAction : undefined;
+}
+
+function learnLinkHintMouseClick(event) {
+  // Trusted clicks from keyboard activation have no click count. Vimium's synthetic clicks are
+  // untrusted and already recorded through the hint selection path.
+  if (
+    !event.isTrusted || event.detail < 1 || event.button !== 0 ||
+    (event.pointerType && event.pointerType !== "mouse") ||
+    event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+  ) {
+    return;
+  }
+  const target = event.composedPath().find((node) =>
+    node instanceof Element && node.matches(usageLinkSelector + ", " + usageButtonSelector)
+  );
+  if (target && !target.matches(':disabled, [aria-disabled="true"]')) {
+    chrome.runtime.sendMessage({
+      handler: "recordLinkHintMouseClick",
+      predictionKey: hintPredictionKey(target, hintUsageKey(target)),
+    }).catch(() => {});
+  }
 }
 
 class LinkHintsMode {

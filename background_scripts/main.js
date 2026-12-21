@@ -612,6 +612,10 @@ const HintCoordinator = {
   },
 };
 
+function isLinkHintTargetKey(value) {
+  return typeof value === "string" && value.length <= 512 && /^(link|button):/.test(value);
+}
+
 const sendRequestHandlers = {
   runBackgroundCommand(request, sender) {
     return BackgroundCommands[request.registryEntry.command](request, sender);
@@ -693,20 +697,34 @@ const sendRequestHandlers = {
     if (sender.tab.incognito || typeof page !== "string" || !/^https?:\/\//.test(page)) {
       return;
     }
-    const validTarget = (value) =>
-      typeof value === "string" && value.length <= 512 && /^(link|button):/.test(value);
     return Promise.all([
-      validTarget(target) ? linkHintUsage.record(page, target) : null,
+      isLinkHintTargetKey(target) ? linkHintUsage.record(page, target) : null,
       typeof context === "string" && context.length <= 4096
         ? linkHintPrediction.record(
           sender.tab.id,
           page,
-          validTarget(predictionKey) ? predictionKey : null,
+          isLinkHintTargetKey(predictionKey) ? predictionKey : null,
           context,
           acceptedSuggestion,
         )
         : null,
     ]);
+  },
+  recordLinkHintMouseClick({ predictionKey }, sender) {
+    // The sender's document URL stays valid even when a primary click starts a navigation.
+    const url = sender.frameId === 0 ? sender.url : sender.tab.url;
+    const page = linkHintUsage.pageKey({ url, incognito: sender.tab.incognito });
+    if (!page) {
+      return;
+    }
+    const { isEnabledForUrl, passKeys } = exclusions.isEnabledForUrl(url);
+    if (isEnabledForUrl && !passKeys.includes("f")) {
+      return linkHintPrediction.record(
+        sender.tab.id,
+        page,
+        isLinkHintTargetKey(predictionKey) ? predictionKey : null,
+      );
+    }
   },
 
   async initializeFrame(_request, sender) {
