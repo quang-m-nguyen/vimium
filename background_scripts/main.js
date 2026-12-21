@@ -11,6 +11,7 @@ import "../background_scripts/completion/search_wrapper.js";
 import "../background_scripts/completion/completers.js";
 import "../background_scripts/tab_operations.js";
 import * as marks from "../background_scripts/marks.js";
+import * as linkHintUsage from "./link_hint_usage.js";
 
 import * as completers from "./completion/completers.js";
 
@@ -528,9 +529,12 @@ const HintCoordinator = {
   async prepareToActivateLinkHintsMode(
     tabId,
     originatingFrameId,
-    { modeIndex, requestedByHelpDialog, isExtensionPage },
+    { modeIndex, requestedByHelpDialog, isExtensionPage, usagePage },
   ) {
-    const frameIds = await getFrameIdsForTab(tabId);
+    const [frameIds, rankedTargets] = await Promise.all([
+      getFrameIdsForTab(tabId),
+      usagePage ? linkHintUsage.rankedTargets(usagePage).catch(() => []) : [],
+    ]);
     // If link hints was triggered on a Vimium extension page (like the vimium help dialog or
     // options page), we cannot directly retrieve the frameIds for those pages using the
     // getFrameIdsForTab. However, as a workaround, if those pages were the pages activating hints,
@@ -547,6 +551,7 @@ const HintCoordinator = {
           messageType: "getHintDescriptors",
           modeIndex,
           requestedByHelpDialog,
+          trackUsage: Boolean(usagePage),
         },
         { frameId },
       );
@@ -585,6 +590,8 @@ const HintCoordinator = {
           originatingFrameId: originatingFrameId,
           frameIdToHintDescriptors: outgoingFrameIdToHintDescriptors,
           modeIndex: modeIndex,
+          usagePage,
+          rankedTargets,
         },
         { frameId },
       ).catch((error) => {
@@ -670,7 +677,22 @@ const sendRequestHandlers = {
     HintCoordinator.broadcastLinkHintsMessage(request, sender);
   },
   prepareToActivateLinkHintsMode(request, sender) {
-    HintCoordinator.prepareToActivateLinkHintsMode(sender.tab.id, sender.frameId, request);
+    const usagePage = request.trackUsage && !request.requestedByHelpDialog &&
+        !request.isExtensionPage
+      ? linkHintUsage.pageKey(sender.tab)
+      : null;
+    return HintCoordinator.prepareToActivateLinkHintsMode(sender.tab.id, sender.frameId, {
+      ...request,
+      usagePage,
+    });
+  },
+  recordLinkHintUsage({ page, target }, sender) {
+    if (
+      !sender.tab.incognito && typeof page === "string" && typeof target === "string" &&
+      target.length <= 512 && /^(link|button):/.test(target)
+    ) {
+      return linkHintUsage.record(page, target);
+    }
   },
 
   async initializeFrame(_request, sender) {

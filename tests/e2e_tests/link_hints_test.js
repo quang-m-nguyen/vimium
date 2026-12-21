@@ -49,6 +49,46 @@ context("link hints", () => {
     await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length == 0);
   });
 
+  for (const filterLinkHints of [false, true]) {
+    should(
+      `learn frequent targets with ${filterLinkHints ? "filtered" : "letter"} hints`,
+      async ({ tab }) => {
+        await tab.harness.setSettings({ autoActivateLinkHints: true, filterLinkHints });
+        await tab.load(
+          '<button id="frequent" onclick="this.dataset.used = 1">Frequent</button> ' +
+            '<button id="other" onclick="this.dataset.used = 1">Other</button>',
+        );
+        const allHints = await tab.hintMarkers();
+        assert.equal(2, allHints.length);
+        const frequentHint = await tab.evaluate(() =>
+          Array.from(document.querySelectorAll(".vimiumHintMarker"))
+            .sort((a, b) => parseFloat(a.style.left) - parseFloat(b.style.left))[0].textContent
+            .trim()
+        );
+        for (let count = 0; count < 2; count++) {
+          await tab.keys(frequentHint.split(":")[0]);
+          await tab.waitFor(() =>
+            tab.evaluate(() => document.querySelector("#frequent").dataset.used)
+          );
+          await tab.page.reload();
+          await tab.waitForVimium();
+          assert.equal(count === 0 ? allHints : [frequentHint], await tab.hintMarkers());
+        }
+
+        await tab.keys("<s-space>");
+        await tab.waitFor(async () => (await tab.hintMarkers()).length === 2);
+        assert.equal(allHints, await tab.hintMarkers());
+        await tab.keys("<s-space>");
+        await tab.waitFor(async () => (await tab.hintMarkers()).length === 1);
+        assert.equal([frequentHint], await tab.hintMarkers());
+        await tab.page.keyboard.press("Alt");
+        await tab.waitFor(async () => (await tab.hintMarkers({ timeoutMs: 0 })).length === 0);
+        await tab.page.keyboard.press("Alt");
+        assert.equal([frequentHint], await tab.hintMarkers());
+      },
+    );
+  }
+
   should("open a link in a new tab", async ({ tab }) => {
     await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
     await tab.keys("F");

@@ -110,6 +110,7 @@ class HintDescriptor {
   frameId; // The frameId that the hint is local to.
   localIndex; // An index into the owner frame's localHints.
   linkText; // The link's text. This is non-null only for FilterHints.
+  usageKey;
   constructor(o) {
     Object.seal(this);
     if (o) {
@@ -274,13 +275,14 @@ const HintCoordinator = {
       modeIndex: availableModes.indexOf(mode),
       isExtensionPage,
       requestedByHelpDialog: globalThis.isVimiumHelpDialog,
+      trackUsage: [OPEN_IN_CURRENT_TAB, OPEN_IN_NEW_BG_TAB, OPEN_IN_NEW_FG_TAB].includes(mode),
     });
   },
 
   // Returns a list of HintDescriptors. Hint descriptors are global. They include all of the
   // information necessary for each frame to determine whether and when a hint from *any* frame is
   // selected.
-  getHintDescriptors({ modeIndex, requestedByHelpDialog }, _sender) {
+  getHintDescriptors({ modeIndex, requestedByHelpDialog, trackUsage }, _sender) {
     if (!DomUtils.isReady() || DomUtils.windowIsTooSmall()) {
       return [];
     }
@@ -294,11 +296,12 @@ const HintCoordinator = {
     } else {
       this.localHints = LocalHints.getLocalHints(requireHref);
     }
-    this.localHintDescriptors = this.localHints.map(({ linkText }, localIndex) => (
+    this.localHintDescriptors = this.localHints.map(({ element, linkText }, localIndex) => (
       new HintDescriptor({
         frameId,
         localIndex,
         linkText,
+        usageKey: trackUsage ? hintUsageKey(element) : undefined,
       })
     ));
     return this.localHintDescriptors;
@@ -308,7 +311,9 @@ const HintCoordinator = {
   // descriptors. We also propagate the key state between frames. Therefore, the hint-selection
   // process proceeds in lock step in every frame, and this.linkHintsMode is in the same state in
   // every frame.
-  activateMode({ frameId, frameIdToHintDescriptors, modeIndex, originatingFrameId }) {
+  activateMode(
+    { frameId, frameIdToHintDescriptors, modeIndex, originatingFrameId, usagePage, rankedTargets },
+  ) {
     // We do not receive the frame's own hint descritors back from the background page. Instead, we
     // merge them with the hint descriptors from other frames here. Note that
     // this.localHintDescriptors can be null if "getHintDescriptors" failed in this frame when it
@@ -326,7 +331,10 @@ const HintCoordinator = {
     if (frameId !== originatingFrameId) {
       this.onExit = [];
     }
-    this.linkHintsMode = new LinkHintsMode(hintDescriptors, availableModes[modeIndex]);
+    this.linkHintsMode = new LinkHintsMode(hintDescriptors, availableModes[modeIndex], {
+      usagePage,
+      rankedTargets,
+    });
     // Replay keydown events which we missed (but for filtered hints only).
     if (Settings.get("filterLinkHints" && this.cacheAllKeydownEvents)) {
       this.cacheAllKeydownEvents.replayKeydownEvents();
@@ -337,6 +345,9 @@ const HintCoordinator = {
   // The following messages are exchanged between frames while link-hints mode is active.
   updateKeyState(request) {
     this.linkHintsMode.updateKeyState(request);
+  },
+  toggleView() {
+    this.linkHintsMode.toggleView();
   },
   rotateHints() {
     this.linkHintsMode.rotateHints();
@@ -450,13 +461,33 @@ function optionTapHandlers(onTap) {
   };
 }
 
+function hintUsageKey(element) {
+  if (element.matches("a[href], area[href]") && /^https?:\/\//i.test(element.href)) {
+    try {
+      const url = new URL(element.href);
+      const key = "link:" + url.origin + url.pathname + url.hash;
+      return key.length <= 512 ? key : undefined;
+    } catch {
+      return;
+    }
+  }
+  if (element.matches('button, [role="button"], input[type="button"], input[type="submit"]')) {
+    const name = (element.id || element.getAttribute("aria-label") ||
+      element.textContent.trim() || element.getAttribute("value"))?.trim();
+    if (name) {
+      return ("button:" + location.origin + location.pathname + ":" + name).slice(0, 512);
+    }
+  }
+}
+
 class LinkHintsMode {
   // @mode: One of the enums listed at the top of this file.
-  constructor(hintDescriptors, mode) {
+  constructor(hintDescriptors, mode, { usagePage, rankedTargets = [] } = {}) {
     if (mode == null) {
       mode = OPEN_IN_CURRENT_TAB;
     }
     this.mode = mode;
+    this.usagePage = usagePage;
     // We need documentElement to be ready in order to append links.
     if (!document.documentElement) {
       return;
@@ -484,8 +515,23 @@ class LinkHintsMode {
     // stable.
     this.stableSortCount = 0;
     this.hintMarkers = hintDescriptors.map((desc) => this.createMarkerFor(desc));
+    const firstMarkerByTarget = new Map();
+    for (const marker of this.hintMarkers) {
+      const key = marker.hintDescriptor.usageKey;
+      if (key && !firstMarkerByTarget.has(key)) {
+        firstMarkerByTarget.set(key, marker);
+      }
+    }
+    this.popularMarkers = new Set(
+      rankedTargets.map((key) => firstMarkerByTarget.get(key)).filter(Boolean).slice(0, 6),
+    );
+    this.showPopular = this.popularMarkers.size > 0 &&
+      this.popularMarkers.size < this.hintMarkers.length;
     this.markerMatcher = Settings.get("filterLinkHints") ? new FilterHints() : new AlphabetHints();
     this.markerMatcher.fillInMarkers(this.hintMarkers);
+    if (this.showPopular) {
+      this.refreshHintView();
+    }
 
     this.hintMode = new Mode();
     this.hintMode.init({
@@ -586,7 +632,14 @@ class LinkHintsMode {
         : "";
       const indicator = this.mode.indicator + (typedCharacters ? `: \"${typedCharacters}\"` : "") +
         ".";
-      this.hintMode.setIndicator(indicator);
+      const view = this.showPopular ? "Popular" : "All";
+      const canSwitch = this.popularMarkers.size > 0 &&
+        this.popularMarkers.size < this.hintMarkers.length;
+      this.hintMode.setIndicator(
+        this.usagePage
+          ? indicator + " " + view + (canSwitch ? " · Shift+Space to switch" : "")
+          : indicator,
+      );
     }
   }
 
@@ -686,6 +739,11 @@ class LinkHintsMode {
         this.tabCount++;
       }
       this.updateVisibleMarkers();
+    } else if (
+      event.key === " " && event.shiftKey &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && this.usagePage
+    ) {
+      HintCoordinator.sendMessage("toggleView");
     } else if ((event.key === " ") && this.markerMatcher.shouldRotateHints(event)) {
       HintCoordinator.sendMessage("rotateHints");
     } else {
@@ -717,6 +775,29 @@ class LinkHintsMode {
     }
   }
 
+  toggleView() {
+    if (this.popularMarkers.size === 0 || this.popularMarkers.size === this.hintMarkers.length) {
+      return;
+    }
+    this.showPopular = !this.showPopular;
+    this.refreshHintView();
+    this.setIndicator();
+  }
+
+  refreshHintView() {
+    this.tabCount = 0;
+    this.markerMatcher.hintKeystrokeQueue = [];
+    if (this.markerMatcher.linkTextKeystrokeQueue) {
+      this.markerMatcher.linkTextKeystrokeQueue = [];
+    }
+    const { linksMatched } = this.markerMatcher.getMatchingHints(
+      this.hintMarkers,
+      0,
+      this.showPopular ? this.popularMarkers : null,
+    );
+    this.renderMatchingMarkers(linksMatched);
+  }
+
   updateVisibleMarkers() {
     const { hintKeystrokeQueue, linkTextKeystrokeQueue } = this.markerMatcher;
     return HintCoordinator.sendMessage("updateKeyState", {
@@ -732,21 +813,26 @@ class LinkHintsMode {
     const { linksMatched, userMightOverType } = this.markerMatcher.getMatchingHints(
       this.hintMarkers,
       tabCount,
+      this.showPopular ? this.popularMarkers : null,
     );
     if (linksMatched.length === 0) {
       this.deactivateMode();
     } else if (linksMatched.length === 1) {
       this.activateLink(linksMatched[0], userMightOverType);
     } else {
-      for (const marker of this.hintMarkers) {
-        this.hideMarker(marker);
-      }
-      for (const matched of linksMatched) {
-        this.showMarker(matched, this.markerMatcher.hintKeystrokeQueue.length);
-      }
+      this.renderMatchingMarkers(linksMatched);
     }
 
     return this.setIndicator();
+  }
+
+  renderMatchingMarkers(linksMatched) {
+    for (const marker of this.hintMarkers) {
+      this.hideMarker(marker);
+    }
+    for (const matched of linksMatched) {
+      this.showMarker(matched, this.markerMatcher.hintKeystrokeQueue.length);
+    }
   }
 
   markerOverlapsStack(marker, stack) {
@@ -842,6 +928,14 @@ class LinkHintsMode {
       clickEl = localHint.element;
       HintCoordinator.onExit.push((isSuccess) => {
         if (isSuccess) {
+          const target = linkMatched.hintDescriptor.usageKey;
+          if (this.usagePage && target) {
+            chrome.runtime.sendMessage({
+              handler: "recordLinkHintUsage",
+              page: this.usagePage,
+              target,
+            }).catch(() => {});
+          }
           if (localHint.reason === "Frame.") {
             return Utils.nextTick(() => focusThisFrame({ highlight: true }));
           } else if (localHint.reason === "Scroll.") {
@@ -1010,10 +1104,12 @@ class AlphabetHints {
     return hints.sort().map((str) => str.reverse());
   }
 
-  getMatchingHints(hintMarkers) {
+  getMatchingHints(hintMarkers, _tabCount, visibleMarkers) {
     const matchString = this.hintKeystrokeQueue.join("");
     return {
-      linksMatched: hintMarkers.filter((m) => m.hintString.startsWith(matchString)),
+      linksMatched: hintMarkers.filter((m) =>
+        (!visibleMarkers || visibleMarkers.has(m)) && m.hintString.startsWith(matchString)
+      ),
     };
   }
 
@@ -1083,12 +1179,13 @@ class FilterHints {
     return this.getMatchingHints(hintMarkers, 0);
   }
 
-  getMatchingHints(hintMarkers, tabCount) {
+  getMatchingHints(hintMarkers, tabCount, visibleMarkers) {
     // At this point, linkTextKeystrokeQueue and hintKeystrokeQueue have been updated to reflect the
     // latest input. Use them to filter the link hints accordingly.
     const matchString = this.hintKeystrokeQueue.join("");
-    let linksMatched = this.filterLinkHints(hintMarkers);
+    let linksMatched = this.filterLinkHints(hintMarkers, visibleMarkers);
     linksMatched = linksMatched.filter((linkMarker) =>
+      (!visibleMarkers || visibleMarkers.has(linkMarker)) &&
       linkMarker.hintString.startsWith(matchString)
     );
 
@@ -1138,12 +1235,13 @@ class FilterHints {
   }
 
   // Filter link hints by search string, renumbering the hints as necessary.
-  filterLinkHints(hintMarkers) {
+  filterLinkHints(hintMarkers, visibleMarkers) {
     const scoreFunction = this.scoreLinkHint(this.linkTextKeystrokeQueue.join(""));
     const matchingHintMarkers = hintMarkers
       .filter((linkMarker) => {
         linkMarker.score = scoreFunction(linkMarker);
-        return (this.linkTextKeystrokeQueue.length === 0) || (linkMarker.score > 0);
+        return this.linkTextKeystrokeQueue.length === 0 ||
+          (linkMarker.score > 0 && (!visibleMarkers || visibleMarkers.has(linkMarker)));
       }).sort(function (a, b) {
         if (b.score === a.score) {
           return b.stableSortCount - a.stableSortCount;
@@ -1158,7 +1256,7 @@ class FilterHints {
     ) {
       // We don't accept typed text which doesn't match any hints.
       this.linkTextKeystrokeQueue.pop();
-      return this.filterLinkHints(hintMarkers);
+      return this.filterLinkHints(hintMarkers, visibleMarkers);
     } else {
       let linkHintNumber = 1;
       return matchingHintMarkers.map((m) => {
