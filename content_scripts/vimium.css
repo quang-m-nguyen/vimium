@@ -131,6 +131,17 @@ div.internal-vimium-hint-marker > .matchingCharacter {
   color: #d4ac3a;
 }
 
+div.internal-vimium-hint-marker.vimiumHintPrediction::after {
+  content: "Tab";
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 3px;
+  border-radius: 2px;
+  background: #173b67;
+  color: white;
+  font: bold 10px Helvetica, Arial, sans-serif;
+}
+
 div > .vimiumActiveHintMarker span {
   color: #a07555 !important;
 }

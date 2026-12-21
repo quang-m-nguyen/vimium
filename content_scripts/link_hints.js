@@ -111,6 +111,7 @@ class HintDescriptor {
   localIndex; // An index into the owner frame's localHints.
   linkText; // The link's text. This is non-null only for FilterHints.
   usageKey;
+  predictionKey;
   constructor(o) {
     Object.seal(this);
     if (o) {
@@ -296,14 +297,16 @@ const HintCoordinator = {
     } else {
       this.localHints = LocalHints.getLocalHints(requireHref);
     }
-    this.localHintDescriptors = this.localHints.map(({ element, linkText }, localIndex) => (
-      new HintDescriptor({
+    this.localHintDescriptors = this.localHints.map(({ element, linkText }, localIndex) => {
+      const usageKey = trackUsage ? hintUsageKey(element) : undefined;
+      return new HintDescriptor({
         frameId,
         localIndex,
         linkText,
-        usageKey: trackUsage ? hintUsageKey(element) : undefined,
-      })
-    ));
+        usageKey,
+        predictionKey: hintPredictionKey(element, usageKey),
+      });
+    });
     return this.localHintDescriptors;
   },
 
@@ -312,7 +315,15 @@ const HintCoordinator = {
   // process proceeds in lock step in every frame, and this.linkHintsMode is in the same state in
   // every frame.
   activateMode(
-    { frameId, frameIdToHintDescriptors, modeIndex, originatingFrameId, usagePage, rankedTargets },
+    {
+      frameId,
+      frameIdToHintDescriptors,
+      modeIndex,
+      originatingFrameId,
+      usagePage,
+      rankedTargets,
+      prediction,
+    },
   ) {
     // We do not receive the frame's own hint descritors back from the background page. Instead, we
     // merge them with the hint descriptors from other frames here. Note that
@@ -334,6 +345,7 @@ const HintCoordinator = {
     this.linkHintsMode = new LinkHintsMode(hintDescriptors, availableModes[modeIndex], {
       usagePage,
       rankedTargets,
+      prediction,
     });
     // Replay keydown events which we missed (but for filtered hints only).
     if (Settings.get("filterLinkHints" && this.cacheAllKeydownEvents)) {
@@ -480,14 +492,34 @@ function hintUsageKey(element) {
   }
 }
 
+function hintPredictionKey(element, key) {
+  if (!key) {
+    return;
+  }
+  if (key.startsWith("link:")) {
+    // A query can change what a link does. Keep query-bearing links out of predictions.
+    return new URL(element.href).search ? undefined : key;
+  }
+  const label = (element.getAttribute("aria-label") || element.textContent.trim() ||
+    element.getAttribute("value"))?.replace(/\s+/g, " ").trim();
+  const sameAction = label && "button:" + JSON.stringify([
+        key,
+        label,
+        element.getAttribute("aria-pressed"),
+        element.getAttribute("aria-expanded"),
+      ]);
+  return sameAction && sameAction.length <= 512 ? sameAction : undefined;
+}
+
 class LinkHintsMode {
   // @mode: One of the enums listed at the top of this file.
-  constructor(hintDescriptors, mode, { usagePage, rankedTargets = [] } = {}) {
+  constructor(hintDescriptors, mode, { usagePage, rankedTargets = [], prediction } = {}) {
     if (mode == null) {
       mode = OPEN_IN_CURRENT_TAB;
     }
     this.mode = mode;
     this.usagePage = usagePage;
+    this.prediction = prediction;
     // We need documentElement to be ready in order to append links.
     if (!document.documentElement) {
       return;
@@ -515,6 +547,15 @@ class LinkHintsMode {
     // stable.
     this.stableSortCount = 0;
     this.hintMarkers = hintDescriptors.map((desc) => this.createMarkerFor(desc));
+    if (prediction?.target) {
+      const matches = this.hintMarkers.filter((marker) =>
+        marker.hintDescriptor.predictionKey === prediction.target
+      );
+      if (matches.length === 1 && matches[0].isLocalMarker()) {
+        this.suggestionMarker = matches[0];
+        this.suggestionFrameUrl = location.href;
+      }
+    }
     const firstMarkerByTarget = new Map();
     for (const marker of this.hintMarkers) {
       const key = marker.hintDescriptor.usageKey;
@@ -583,6 +624,9 @@ class LinkHintsMode {
     for (const el of markerEls) {
       this.containerEl.appendChild(el);
     }
+    if (this.suggestionMarker) {
+      this.containerEl.appendChild(this.suggestionMarker.element);
+    }
 
     // TODO(philc): 2024-03-27 Remove this hasPopoverSupport check once Firefox has popover support.
     // Also move this CSS into vimium.css.
@@ -621,6 +665,7 @@ class LinkHintsMode {
   }
 
   setIndicator() {
+    const showsSuggestion = this.updateSuggestionBadge();
     // If we're waiting for enter confirmation, we're showing an HUD message; don't clobber it.
     if (this.confirming === "enter") {
       return;
@@ -637,7 +682,8 @@ class LinkHintsMode {
         this.popularMarkers.size < this.hintMarkers.length;
       this.hintMode.setIndicator(
         this.usagePage
-          ? indicator + " " + view + (canSwitch ? " · Shift+Space to switch" : "")
+          ? indicator + " " + view + (canSwitch ? " · Shift+Space to switch" : "") +
+            (showsSuggestion ? " · Tab to select" : "")
           : indicator,
       );
     }
@@ -733,12 +779,19 @@ class LinkHintsMode {
         HintCoordinator.sendMessage("activateActiveHintMarker");
       }
     } else if (event.key === "Tab") {
+      if (
+        !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+        this.canAcceptSuggestion()
+      ) {
+        this.activateLink(this.suggestionMarker, false, true);
+        return handlerStack.suppressEvent;
+      }
       if (event.shiftKey) {
         this.tabCount--;
       } else {
         this.tabCount++;
       }
-      this.updateVisibleMarkers();
+      this.updateVisibleMarkers(false);
     } else if (
       event.key === " " && event.shiftKey &&
       !event.altKey && !event.ctrlKey && !event.metaKey && this.usagePage
@@ -775,6 +828,51 @@ class LinkHintsMode {
     }
   }
 
+  isSuggestionAvailable() {
+    const marker = this.suggestionMarker;
+    if (
+      !marker?.element.isConnected || marker.element.style.display === "none" ||
+      this.suggestionFrameUrl !== location.href ||
+      this.confirming || this.markerMatcher.hintKeystrokeQueue.length ||
+      this.markerMatcher.linkTextKeystrokeQueue?.length
+    ) {
+      return false;
+    }
+    const target = marker.localHint.element;
+    if (
+      !target.isConnected || target.matches(':disabled, [aria-disabled="true"]') ||
+      hintPredictionKey(target, hintUsageKey(target)) !== this.prediction.target
+    ) {
+      return false;
+    }
+    const rect = DomUtils.getVisibleClientRect(target, true);
+    return Boolean(
+      rect && target.contains(
+        LocalHints.getElementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
+      ),
+    );
+  }
+
+  updateSuggestionBadge() {
+    const visible = this.isSuggestionAvailable();
+    this.suggestionMarker?.element.classList.toggle("vimiumHintPrediction", visible);
+    return visible;
+  }
+
+  canAcceptSuggestion() {
+    const label = this.suggestionMarker?.element;
+    if (!label?.classList.contains("vimiumHintPrediction") || !this.isSuggestionAvailable()) {
+      return false;
+    }
+    const rect = label.getBoundingClientRect();
+    const badge = getComputedStyle(label, "::after");
+    const visible = label.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true });
+    return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 &&
+      rect.right <= globalThis.innerWidth && rect.bottom <= globalThis.innerHeight &&
+      visible !== false && badge.content === '"Tab"' && badge.display !== "none" &&
+      badge.visibility === "visible" && Number(badge.opacity) > 0;
+  }
+
   toggleView() {
     if (this.popularMarkers.size === 0 || this.popularMarkers.size === this.hintMarkers.length) {
       return;
@@ -798,16 +896,17 @@ class LinkHintsMode {
     this.renderMatchingMarkers(linksMatched);
   }
 
-  updateVisibleMarkers() {
+  updateVisibleMarkers(activateSingleMatch = true) {
     const { hintKeystrokeQueue, linkTextKeystrokeQueue } = this.markerMatcher;
     return HintCoordinator.sendMessage("updateKeyState", {
       hintKeystrokeQueue,
       linkTextKeystrokeQueue,
       tabCount: this.tabCount,
+      activateSingleMatch,
     });
   }
 
-  updateKeyState({ hintKeystrokeQueue, linkTextKeystrokeQueue, tabCount }) {
+  updateKeyState({ hintKeystrokeQueue, linkTextKeystrokeQueue, tabCount, activateSingleMatch }) {
     Object.assign(this.markerMatcher, { hintKeystrokeQueue, linkTextKeystrokeQueue });
 
     const { linksMatched, userMightOverType } = this.markerMatcher.getMatchingHints(
@@ -817,7 +916,7 @@ class LinkHintsMode {
     );
     if (linksMatched.length === 0) {
       this.deactivateMode();
-    } else if (linksMatched.length === 1) {
+    } else if (linksMatched.length === 1 && activateSingleMatch !== false) {
       this.activateLink(linksMatched[0], userMightOverType);
     } else {
       this.renderMatchingMarkers(linksMatched);
@@ -916,7 +1015,7 @@ class LinkHintsMode {
   // When only one hint remains, activate it in the appropriate way. The current frame may or may
   // not contain the matched link, and may or may not have the focus. The resulting four cases are
   // accounted for here by selectively pushing the appropriate HintCoordinator.onExit handlers.
-  activateLink(linkMatched, userMightOverType) {
+  activateLink(linkMatched, userMightOverType, acceptedSuggestion = false) {
     let clickEl;
     if (userMightOverType == null) {
       userMightOverType = false;
@@ -929,11 +1028,14 @@ class LinkHintsMode {
       HintCoordinator.onExit.push((isSuccess) => {
         if (isSuccess) {
           const target = linkMatched.hintDescriptor.usageKey;
-          if (this.usagePage && target) {
+          if (this.usagePage && (target || this.prediction?.context)) {
             chrome.runtime.sendMessage({
               handler: "recordLinkHintUsage",
               page: this.usagePage,
               target,
+              predictionKey: linkMatched.hintDescriptor.predictionKey,
+              context: this.prediction?.context,
+              acceptedSuggestion,
             }).catch(() => {});
           }
           if (localHint.reason === "Frame.") {

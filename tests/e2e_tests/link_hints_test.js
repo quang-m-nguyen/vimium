@@ -89,6 +89,70 @@ context("link hints", () => {
     );
   }
 
+  should(
+    "let Tab select only a shown prediction learned from the previous action",
+    async ({ tab }) => {
+      await tab.harness.setSettings({ autoActivateLinkHints: true });
+      const server = tab.harness.server;
+      const destination = server.addInlinePage(
+        '<button id="frequent" onclick="this.dataset.used = 1">Frequent</button> ' +
+          '<button id="other" onclick="this.dataset.used = 1">Other</button>',
+      );
+      const entry = server.addInlinePage(`<a href="${destination}">Usual entry</a>`);
+      const otherEntry = server.addInlinePage(`<a href="${destination}">Other entry</a>`);
+      const visit = async (source = entry) => {
+        await tab.page.goto(server.url(source));
+        await tab.waitForVimium();
+        await tab.keys((await tab.hintMarkers())[0]);
+        await tab.waitFor(() => tab.path() === destination);
+        await tab.waitForVimium();
+        await tab.hintMarkers();
+      };
+      const used = () => tab.evaluate(() => Boolean(document.querySelector("button[data-used]")));
+      const badge = () =>
+        tab.evaluate(() => Boolean(document.querySelector(".vimiumHintPrediction")));
+      const selectFrequent = async () => {
+        const label = await tab.evaluate(() =>
+          Array.from(document.querySelectorAll(".vimiumHintMarker"))
+            .filter((marker) => marker.style.display !== "none")
+            .sort((a, b) => parseFloat(a.style.left) - parseFloat(b.style.left))[0].textContent
+            .trim()
+        );
+        await tab.keys(label);
+        await tab.waitFor(used);
+      };
+
+      for (let count = 0; count < 4; count++) {
+        await visit();
+        assert.equal(false, await badge());
+        await tab.keys("<tab>");
+        assert.equal(false, await used());
+        await selectFrequent();
+      }
+
+      await visit(otherEntry);
+      assert.equal(false, await badge());
+      await tab.keys("<tab>");
+      assert.equal(false, await used());
+
+      await visit();
+      await tab.waitFor(badge);
+      await tab.keys("<s-tab>");
+      assert.equal(false, await used());
+      await tab.page.addStyleTag({
+        content: ".vimiumHintPrediction::after { visibility: hidden; }",
+      });
+      await tab.keys("<tab>");
+      assert.equal(false, await used());
+
+      await visit();
+      await tab.waitFor(badge);
+      await tab.keys("<tab>");
+      await tab.waitFor(used);
+      assert.equal("1", await tab.evaluate(() => document.querySelector("#frequent").dataset.used));
+    },
+  );
+
   should("open a link in a new tab", async ({ tab }) => {
     await tab.load(`<a href="/fixtures/link_destination.html">target</a>`);
     await tab.keys("F");

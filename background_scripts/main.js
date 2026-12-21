@@ -12,6 +12,7 @@ import "../background_scripts/completion/completers.js";
 import "../background_scripts/tab_operations.js";
 import * as marks from "../background_scripts/marks.js";
 import * as linkHintUsage from "./link_hint_usage.js";
+import * as linkHintPrediction from "./link_hint_prediction.js";
 
 import * as completers from "./completion/completers.js";
 
@@ -531,9 +532,10 @@ const HintCoordinator = {
     originatingFrameId,
     { modeIndex, requestedByHelpDialog, isExtensionPage, usagePage },
   ) {
-    const [frameIds, rankedTargets] = await Promise.all([
+    const [frameIds, rankedTargets, prediction] = await Promise.all([
       getFrameIdsForTab(tabId),
       usagePage ? linkHintUsage.rankedTargets(usagePage).catch(() => []) : [],
+      usagePage ? linkHintPrediction.suggestion(tabId, usagePage).catch(() => null) : null,
     ]);
     // If link hints was triggered on a Vimium extension page (like the vimium help dialog or
     // options page), we cannot directly retrieve the frameIds for those pages using the
@@ -592,6 +594,7 @@ const HintCoordinator = {
           modeIndex: modeIndex,
           usagePage,
           rankedTargets,
+          prediction,
         },
         { frameId },
       ).catch((error) => {
@@ -686,13 +689,24 @@ const sendRequestHandlers = {
       usagePage,
     });
   },
-  recordLinkHintUsage({ page, target }, sender) {
-    if (
-      !sender.tab.incognito && typeof page === "string" && typeof target === "string" &&
-      target.length <= 512 && /^(link|button):/.test(target)
-    ) {
-      return linkHintUsage.record(page, target);
+  recordLinkHintUsage({ page, target, predictionKey, context, acceptedSuggestion }, sender) {
+    if (sender.tab.incognito || typeof page !== "string" || !/^https?:\/\//.test(page)) {
+      return;
     }
+    const validTarget = (value) =>
+      typeof value === "string" && value.length <= 512 && /^(link|button):/.test(value);
+    return Promise.all([
+      validTarget(target) ? linkHintUsage.record(page, target) : null,
+      typeof context === "string" && context.length <= 4096
+        ? linkHintPrediction.record(
+          sender.tab.id,
+          page,
+          validTarget(predictionKey) ? predictionKey : null,
+          context,
+          acceptedSuggestion,
+        )
+        : null,
+    ]);
   },
 
   async initializeFrame(_request, sender) {
